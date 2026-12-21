@@ -1,0 +1,91 @@
+name: Manage Pages HTTPS
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "inspect | retrigger | enforce | auto"
+        required: false
+        default: "auto"
+
+permissions:
+  contents: read
+  pages: write
+
+jobs:
+  pages-https:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inspect and manage GitHub Pages HTTPS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOMAIN: "giocolori.com"
+          MODE: ${{ inputs.mode || 'auto' }}
+        run: |
+          set +e
+          REPO="${{ github.repository }}"
+          echo "=== MODE=$MODE REPO=$REPO DOMAIN=$DOMAIN ==="
+
+          echo "--- 1. GET /pages ---"
+          PAGES_JSON=$(gh api -i "/repos/$REPO/pages" 2>&1)
+          echo "$PAGES_JSON"
+
+          echo "--- 2. GET /pages/health ---"
+          HEALTH_JSON=$(gh api -i "/repos/$REPO/pages/health" 2>&1)
+          echo "$HEALTH_JSON"
+
+          if [ "$MODE" = "inspect" ]; then
+            exit 0
+          fi
+
+          CERT_STATE=$(gh api "/repos/$REPO/pages" --jq '.https_certificate.state // "none"' 2>/dev/null || echo "error")
+          HTTPS_ENFORCED=$(gh api "/repos/$REPO/pages" --jq '.https_enforced // false' 2>/dev/null || echo "false")
+          echo "Current CERT_STATE=$CERT_STATE HTTPS_ENFORCED=$HTTPS_ENFORCED"
+
+          if [ "$MODE" = "retrigger" ] || { [ "$MODE" = "auto" ] && [ "$CERT_STATE" != "approved" ]; }; then
+            echo "--- 3. Retriggering cert: PUT cname=null ---"
+            gh api -i -X PUT "/repos/$REPO/pages" --input - <<'JSON'
+          {"cname": null, "https_enforced": false}
+          JSON
+            sleep 5
+
+            echo "--- 4. Setting cname=$DOMAIN ---"
+            gh api -i -X PUT "/repos/$REPO/pages" --input - <<JSON
+          {"cname": "$DOMAIN", "https_enforced": false}
+          JSON
+            sleep 10
+
+            echo "--- 5. GET /pages after retrigger ---"
+            gh api "/repos/$REPO/pages"
+            echo "--- 5b. GET /pages/health after retrigger ---"
+            gh api "/repos/$REPO/pages/health" || true
+          fi
+
+          if [ "$MODE" = "enforce" ] || [ "$MODE" = "auto" ]; then
+            for i in $(seq 1 15); do
+              STATE=$(gh api "/repos/$REPO/pages" --jq '.https_certificate.state // "none"' 2>/dev/null || echo "error")
+              ENF=$(gh api "/repos/$REPO/pages" --jq '.https_enforced // false' 2>/dev/null || echo "false")
+              echo "[poll $i/15] state=$STATE https_enforced=$ENF"
+              if [ "$STATE" = "approved" ]; then
+                if [ "$ENF" != "true" ]; then
+                  echo "--- Enabling https_enforced=true ---"
+                  gh api -i -X PUT "/repos/$REPO/pages" --input - <<JSON
+          {"cname": "$DOMAIN", "https_enforced": true}
+          JSON
+                fi
+                echo "--- Final GET /pages ---"
+                gh api "/repos/$REPO/pages"
+                exit 0
+              fi
+              if [ "$MODE" = "enforce" ]; then
+                echo "--- Attempting https_enforced=true anyway ---"
+                gh api -i -X PUT "/repos/$REPO/pages" --input - <<JSON
+          {"cname": "$DOMAIN", "https_enforced": true}
+          JSON
+                exit 0
+              fi
+              sleep 20
+            done
+            echo "--- Timed out waiting for approved; final GET /pages ---"
+            gh api "/repos/$REPO/pages"
+          fi
